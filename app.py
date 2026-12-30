@@ -1,215 +1,140 @@
-"""Streamlit GUI for the Automated Invoice Generator."""
+"""Simple Dim-Colored Growth & Loss Dashboard."""
 
-import importlib.util
-import math
+import csv
+import html
 import os
-from datetime import datetime
-from pathlib import Path
 
+import altair as alt
+import pandas as pd
 import streamlit as st
 
-
-def load_invoice_module():
-    """Load the core invoice generator module from 'invoice generate.py'."""
-    module_path = Path(__file__).resolve().parent / "invoice generate.py"
-    spec = importlib.util.spec_from_file_location("invoice_generate", module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-inv = load_invoice_module()
-
-
-def parse_editor_items(rows):
-    """Extract valid (item, qty, price) tuples and validation errors from editor rows."""
-    valid_items = []
-    errors = []
-    for idx, row in enumerate(rows, start=1):
-        name = str(row.get("Item") or "").strip()
-        raw_qty = row.get("Qty")
-        raw_price = row.get("Price")
-        qty_missing = raw_qty is None or (isinstance(raw_qty, float) and math.isnan(raw_qty))
-        price_missing = raw_price is None or (isinstance(raw_price, float) and math.isnan(raw_price))
-
-        if not name:
-            if not price_missing and float(raw_price) > 0:
-                errors.append(f"Row {idx}: item name cannot be empty.")
-            continue
-        if qty_missing or int(raw_qty) < 1:
-            errors.append(f"Row {idx} ({name}): quantity must be at least 1.")
-            continue
-        if price_missing or float(raw_price) < 0:
-            errors.append(f"Row {idx} ({name}): price cannot be negative.")
-            continue
-
-        valid_items.append((name, int(raw_qty), float(raw_price)))
-    return valid_items, errors
+INVOICE_FILE = "invoices.csv"
+DIM_CARDS = {
+    "blue": ("#566d87", "#eef2f6", "#d2dce6"),
+    "sage": ("#557a67", "#edf4f0", "#cfe0d7"),
+    "rose": ("#8e5b63", "#f5edef", "#e5d2d6"),
+    "sand": ("#8a7352", "#f5f1eb", "#e3dacb"),
+    "lavender": ("#6d5f7d", "#f2eff5", "#dcd5e4"),
+}
+SEARCH_ICON = (
+    '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#566d87" '
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+    '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+)
+CHART_ICON = (
+    '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#f8fafc" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+    '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>'
+)
 
 
-def render_create_invoice_tab(customers):
-    """Render the invoice creation form, live totals, and PDF download."""
-    st.subheader("Create Invoice")
-
-    customer_options = ["+ New Customer"] + [
-        f"{phone} - {name}" for phone, (name, _) in customers.items()
-    ]
-    selected = st.selectbox("Select Customer", customer_options)
-
-    if selected == "+ New Customer":
-        col1, col2 = st.columns(2)
-        phone = col1.text_input("Phone Number", key="inv_phone").strip()
-        name = col2.text_input("Customer Name", key="inv_name").strip()
-        address = st.text_input("Address", key="inv_address").strip()
-    else:
-        phone = selected.split(" - ", 1)[0]
-        name, address = customers[phone]
-        st.info(f"**Bill to:** {name} ({phone}) — {address}")
-
-    st.markdown("**Invoice Items**")
-    default_rows = [{"Item": "", "Qty": 1, "Price": 0.0}]
-    edited_rows = st.data_editor(
-        default_rows,
-        num_rows="dynamic",
-        column_config={
-            "Item": st.column_config.TextColumn("Item Name", required=False),
-            "Qty": st.column_config.NumberColumn("Qty", min_value=1, max_value=100000, step=1, default=1),
-            "Price": st.column_config.NumberColumn("Price (Rs.)", min_value=0.0, max_value=10000000.0, step=1.0, format="%.2f", default=0.0),
-        },
-        key="items_editor",
-    )
-
-    discount = st.number_input("Discount (%)", min_value=0.0, max_value=100.0, value=0.0, step=1.0)
-    valid_items, item_errors = parse_editor_items(edited_rows)
-
-    subtotal, discount_amt, gst_amt, total = inv.calculate(valid_items, discount)
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Subtotal", f"Rs. {subtotal:.2f}")
-    m2.metric(f"Discount ({discount:g}%)", f"-Rs. {discount_amt:.2f}")
-    m3.metric(f"GST ({inv.GST_RATE}%)", f"Rs. {gst_amt:.2f}")
-    m4.metric("Total", f"Rs. {total:.2f}")
-
-    if st.button("Generate Invoice PDF", type="primary"):
-        if not phone or not name or not address:
-            st.error("Please fill in customer phone, name, and address.")
-            return
-        if item_errors:
-            for err in item_errors:
-                st.error(err)
-            return
-        if not valid_items:
-            st.error("Please add at least one item.")
-            return
-
-        if phone not in customers or customers[phone] != (name, address):
-            customers[phone] = (name, address)
-            inv.save_customers(customers)
-
-        number = f"INV-{datetime.now():%Y%m%d-%H%M%S}"
-        filename, final_total = inv.make_pdf(number, name, phone, address, valid_items, discount)
-        inv.save_invoice(number, phone, name, valid_items, discount, filename)
-        st.session_state["last_pdf"] = filename
-        st.success(f"Saved {filename} and recorded in {inv.INVOICE_FILE}. Total: Rs. {final_total:.2f}")
-
-    last_pdf = st.session_state.get("last_pdf")
-    if last_pdf and os.path.exists(last_pdf):
-        with open(last_pdf, "rb") as pdf_file:
-            st.download_button(
-                label=f"Download {last_pdf}",
-                data=pdf_file.read(),
-                file_name=last_pdf,
-                mime="application/pdf",
-            )
-
-
-def render_customers_tab(customers):
-    """Render the add/update customer form and saved customers table."""
-    st.subheader("Manage Customers")
-
-    with st.form("customer_form", clear_on_submit=True):
-        c1, c2 = st.columns(2)
-        phone = c1.text_input("Phone Number").strip()
-        name = c2.text_input("Customer Name").strip()
-        address = st.text_input("Address").strip()
-        submitted = st.form_submit_button("Save / Update Customer")
-
-    if submitted:
-        if not phone or not name or not address:
-            st.error("Phone, Name, and Address cannot be empty.")
-        else:
-            customers[phone] = (name, address)
-            inv.save_customers(customers)
-            st.success(f"Saved customer {name} ({phone}) to {inv.CUSTOMER_FILE}.")
-
-    if not customers:
-        st.info("No customers saved yet.")
-        return
-
-    rows = [
-        {"Phone": p, "Name": n, "Address": a}
-        for p, (n, a) in customers.items()
-    ]
-    st.dataframe(rows, hide_index=True)
-
-    if os.path.exists(inv.CUSTOMER_FILE):
-        with open(inv.CUSTOMER_FILE, "rb") as f:
-            st.download_button(
-                "Download customers.csv",
-                data=f.read(),
-                file_name=inv.CUSTOMER_FILE,
-                mime="text/csv",
-            )
-
-
-def render_invoices_tab():
-    """Render saved invoice history from invoices.csv and PDF downloads."""
-    st.subheader("Saved Invoices")
-    rows = inv.load_invoices()
+def load_sales():
+    """Load non-customer billing fields from invoices.csv and compute growth/loss."""
+    if not os.path.exists(INVOICE_FILE):
+        return pd.DataFrame()
+    with open(INVOICE_FILE, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
     if not rows:
-        st.info("No invoices saved yet.")
-        return
+        return pd.DataFrame()
 
-    table = [dict(zip(inv.INVOICE_HEADERS, row)) for row in rows if len(row) == len(inv.INVOICE_HEADERS)]
-    st.dataframe(table, hide_index=True)
+    df = pd.DataFrame(rows)[["Invoice No", "Date", "Items", "Subtotal", "Discount", "GST", "Total"]]
+    for col in ["Subtotal", "Discount", "GST", "Total"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
-    c1, c2 = st.columns(2)
-    if os.path.exists(inv.INVOICE_FILE):
-        with open(inv.INVOICE_FILE, "rb") as f:
-            c1.download_button(
-                "Download invoices.csv",
-                data=f.read(),
-                file_name=inv.INVOICE_FILE,
-                mime="text/csv",
-            )
+    df["Growth / Loss"] = df["Total"].diff().fillna(0.0)
+    df["Status"] = df["Growth / Loss"].apply(lambda v: "Growth" if v > 0 else ("Loss" if v < 0 else "Start"))
+    return df
 
-    available_pdfs = [r[-1] for r in rows if r and os.path.exists(r[-1])]
-    if available_pdfs:
-        chosen_pdf = c2.selectbox("Download Invoice PDF", reversed(available_pdfs))
-        with open(chosen_pdf, "rb") as pdf_file:
-            c2.download_button(
-                f"Download {chosen_pdf}",
-                data=pdf_file.read(),
-                file_name=chosen_pdf,
-                mime="application/pdf",
-            )
+
+def render_cards(cards):
+    """Render soft dim-colored metric cards without dark/black text."""
+    blocks = []
+    for title, value, sub, key in cards:
+        fg, bg, bd = DIM_CARDS[key]
+        blocks.append(
+            f'<div style="flex:1;min-width:160px;background:{bg};border:1px solid {bd};'
+            f'border-left:4px solid {fg};border-radius:12px;padding:12px 14px;">'
+            f'<div style="font-size:12px;font-weight:700;color:{fg};text-transform:uppercase;">{html.escape(title)}</div>'
+            f'<div style="font-size:22px;font-weight:700;color:#4a5568;margin:4px 0;">{html.escape(str(value))}</div>'
+            f'<div style="font-size:12px;color:#6b7280;">{html.escape(sub)}</div></div>'
+        )
+    st.markdown(f'<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px;">{"".join(blocks)}</div>', unsafe_allow_html=True)
 
 
 def main():
-    """Run the Streamlit Invoice Generator app."""
-    st.set_page_config(page_title="Invoice Generator", page_icon="🧾", layout="wide")
-    st.title("Automated Invoice Generator")
-
-    customers = inv.load_customers()
-    tab_create, tab_customers, tab_invoices = st.tabs(
-        ["Create Invoice", "Customers", "Invoices"]
+    st.set_page_config(page_title="Growth & Loss Dashboard", page_icon="📉", layout="wide")
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{ background: #f4f6f8; color: #4a5568; }}
+        .hero {{ display:flex;align-items:center;gap:12px;background:linear-gradient(135deg,#7c90a0,#7a9b8e);
+                 padding:16px 20px;border-radius:14px;color:#f8fafc;margin-bottom:14px; }}
+        .search-lbl {{ display:flex;align-items:center;gap:8px;color:#566d87;font-weight:600;margin-bottom:-8px; }}
+        </style>
+        <div class="hero">{CHART_ICON}
+          <div><div style="font-size:24px;font-weight:700;">Sales Growth &amp; Loss Dashboard</div>
+          <div style="font-size:13px;color:#eef2f6;">Simple revenue, growth, and loss overview</div></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
     )
 
-    with tab_create:
-        render_create_invoice_tab(customers)
-    with tab_customers:
-        render_customers_tab(customers)
-    with tab_invoices:
-        render_invoices_tab()
+    df = load_sales()
+    if df.empty:
+        st.info("No sales data found in invoices.csv yet.")
+        return
+
+    st.markdown(f'<div class="search-lbl">{SEARCH_ICON}<span>Search Records</span></div>', unsafe_allow_html=True)
+    query = st.text_input("Search", label_visibility="collapsed", placeholder="Search invoice no, date, or item...", key="search_box").strip().lower()
+    if query:
+        mask = df[["Invoice No", "Date", "Items", "Status"]].astype(str).apply(lambda c: c.str.lower().str.contains(query, regex=False)).any(axis=1)
+        df = df[mask]
+
+    if df.empty:
+        st.warning("No matching records found.")
+        return
+
+    net_change = df["Total"].iloc[-1] - df["Total"].iloc[0] if len(df) > 1 else 0.0
+    net_pct = (net_change / df["Total"].iloc[0] * 100) if len(df) > 1 and df["Total"].iloc[0] else 0.0
+    render_cards([
+        ("Total Sales", f"Rs. {df['Total'].sum():,.2f}", f"{len(df)} record(s)", "blue"),
+        ("Net Growth / Loss", f"{net_change:+,.2f}", f"{net_pct:+.1f}% vs first", "sage" if net_change >= 0 else "rose"),
+        ("Average Sale", f"Rs. {df['Total'].mean():,.2f}", "Per invoice", "lavender"),
+        ("Total GST", f"Rs. {df['GST'].sum():,.2f}", f"Discounts: Rs. {df['Discount'].sum():,.2f}", "sand"),
+    ])
+
+    c1, c2 = st.columns(2)
+    axis_cfg = alt.Axis(labelColor="#5a6778", titleColor="#5a6778", gridColor="#e2e8f0")
+    growth_chart = (
+        alt.Chart(df).mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5, opacity=0.85)
+        .encode(
+            x=alt.X("Invoice No:N", sort=None, axis=axis_cfg),
+            y=alt.Y("Growth / Loss:Q", axis=axis_cfg),
+            color=alt.Color("Status:N", scale=alt.Scale(domain=["Growth", "Loss", "Start"], range=["#6b9b83", "#b3747d", "#7b91a8"])),
+            tooltip=["Invoice No", "Total", "Growth / Loss", "Status"],
+        ).properties(title=alt.Title("Growth vs Loss (Rs.)", color="#566d87"), height=250)
+    )
+    trend_chart = (
+        alt.Chart(df).mark_area(line={"color": "#5f7d99"}, color="#c6d4e1", opacity=0.6)
+        .encode(
+            x=alt.X("Invoice No:N", sort=None, axis=axis_cfg),
+            y=alt.Y("Total:Q", axis=axis_cfg),
+            tooltip=["Invoice No", "Date", "Total"],
+        ).properties(title=alt.Title("Sales Trend (Rs.)", color="#566d87"), height=250)
+    )
+    c1.altair_chart(growth_chart, width="stretch")
+    c2.altair_chart(trend_chart, width="stretch")
+
+    styled = (
+        df.style
+        .set_properties(subset=["Invoice No", "Date"], **{"background-color": "#eef2f6", "color": "#566d87"})
+        .set_properties(subset=["Items"], **{"background-color": "#f2eff5", "color": "#6d5f7d"})
+        .set_properties(subset=["Subtotal", "Total"], **{"background-color": "#edf4f0", "color": "#557a67"})
+        .set_properties(subset=["Discount"], **{"background-color": "#f5edef", "color": "#8e5b63"})
+        .set_properties(subset=["GST"], **{"background-color": "#f5f1eb", "color": "#8a7352"})
+        .set_properties(subset=["Growth / Loss", "Status"], **{"background-color": "#eef3f7", "color": "#566d87"})
+    )
+    st.dataframe(styled, hide_index=True, width="stretch")
 
 
 if __name__ == "__main__":
